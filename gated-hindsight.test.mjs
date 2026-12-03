@@ -219,7 +219,7 @@ test('default entry imports the absolute installed path under HOME unchanged', a
 test('installed extension factory preserves tools, retention, shutdown and exact injection parsing', async (t) => {
   const installed = join(homedir(), '.hindsight/coding-agents');
   const version = JSON.parse(fs.readFileSync(join(installed, 'package.json'), 'utf8')).version;
-  assert.ok(['0.8.7', '0.8.8'].includes(version));
+  assert.ok(['0.8.7', '0.8.8', '0.9.1'].includes(version));
   const root = fs.mkdtempSync(join(tmpdir(), 'gated-hindsight-actual-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const saved = Object.fromEntries(['HOME', 'TMPDIR', 'HINDSIGHT_LOG_FILE', 'HINDSIGHT_DIAG_FILE']
@@ -237,8 +237,10 @@ test('installed extension factory preserves tools, retention, shutdown and exact
   const { createPiExtension, buildSystemInjection, formatPageFallback, formatRecallFallback } = await import(pathToFileURL(copy).href);
   assert.equal(buildSystemInjection('A fact.'), MEMORY_PREAMBLE + 'A fact.\n</hindsight_memory>');
   const h = host(0.99);
+  h.ctx.cwd = process.cwd();
   const calls = [];
   const core = {
+    setNotifier: () => {},
     seedIfCold: async () => { calls.push('seed'); },
     toolSpecs: () => [{ name: 'hindsight_retain', description: 'retain', inputSchema: {},
       handler: async () => ({ content: [{ type: 'text', text: 'tool retained' }] }) }],

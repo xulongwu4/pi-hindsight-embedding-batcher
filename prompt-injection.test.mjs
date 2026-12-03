@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { registerPromptInjection } from './prompt-injection.mjs';
+import { gateHindsightResult } from './relevance-gate.mjs';
 
 const installedRoot = join(homedir(), '.hindsight/coding-agents');
 
@@ -32,6 +33,17 @@ function fixture(t, options = {}) {
       hasUI: false, sessionManager: { getSessionId: () => sessionId }, ...context,
     });
   return { root, cacheRoot, packageFile, handlers, warnings, id, file, save, read, emit };
+}
+
+for (const version of ['0.8.7', '0.8.8', '0.9.1']) {
+  test(`${version}: refreshes only retrieval fields`, async (t) => {
+    const h = fixture(t);
+    fs.writeFileSync(h.packageFile, JSON.stringify({ name: '@vectorize-io/hindsight-coding-agents', version }));
+    h.save({ reflectAnswer: 'stale', reflectAttempts: 1, turns: 2, pages: ['keep'], unknown: true });
+    await h.emit();
+    assert.deepEqual(h.read(), { turns: 2, pages: ['keep'], unknown: true });
+    assert.deepEqual(h.warnings, []);
+  });
 }
 
 test('only registers before_agent_start and removes only the retrieval gate', async (t) => {
@@ -216,7 +228,8 @@ test('TypeScript entry point registers only the invalidator', async () => {
 test('installed Hindsight hook regression', {
   skip: !fs.existsSync(join(installedRoot, 'dist/pi.js')) && 'installed bundle unavailable',
 }, async (t) => {
-  assert.ok(['0.8.7', '0.8.8'].includes(JSON.parse(fs.readFileSync(join(installedRoot, 'package.json'), 'utf8')).version));
+  const version = JSON.parse(fs.readFileSync(join(installedRoot, 'package.json'), 'utf8')).version;
+  assert.ok(['0.8.7', '0.8.8', '0.9.1'].includes(version));
   const root = fs.mkdtempSync(join(tmpdir(), 'hindsight-actual-hook-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const originalEnv = Object.fromEntries(['TMPDIR', 'HINDSIGHT_LOG_FILE', 'HINDSIGHT_DIAG_FILE',
@@ -238,9 +251,10 @@ test('installed Hindsight hook regression', {
 
   function actual(st, autoInject, overrides = {}) {
     const h = fixture(st);
+    fs.writeFileSync(h.packageFile, JSON.stringify({ name: '@vectorize-io/hindsight-coding-agents', version }));
     const queries = [];
     const cfg = { autoInject, injectTimeoutMs: 100, reflectTimeoutMs: 100,
-      pageRefreshEveryTurns: 3, retainSessions: false, logLevel: 'error' };
+      pageRefreshEveryTurns: 3, retainSessions: false, sessionContext: [], logLevel: 'error' };
     const client = {
       bank: 'test-bank',
       listPages: async () => [],
@@ -274,6 +288,40 @@ test('installed Hindsight hook regression', {
     const cache = () => JSON.parse(fs.readFileSync(join(cacheRoot, `${h.id}.json`), 'utf8'));
     return { h, core, send, cache, queries };
   }
+
+  await t.test('actual recall output survives gating on initial, subsequent and refresh turns', async (st) => {
+    const a = actual(st, 'recall', { listPages: async () => [{ id: 'p', name: 'Page' }] });
+    const warnings = [];
+    st.mock.method(globalThis, 'fetch', async (url, options) => {
+      assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/decisions');
+      assert.equal(options.headers['x-goog-api-key'], 'test-google-key');
+      const body = JSON.parse(options.body);
+      return new Response(JSON.stringify({ answers: Object.fromEntries(
+        Object.keys(body.questions).map(id => [id, { type: 'noul', noul: 0.99 }])) }));
+    });
+    const ctx = {
+      ui: { notify: message => warnings.push(message) },
+      sessionManager: { getBranch: () => [] },
+      modelRegistry: { getApiKeyForProvider: async () => 'test-google-key' },
+    };
+    for (const [index, prompt] of ['alpha goal', 'beta goal', 'gamma goal'].entries()) {
+      const raw = await a.send(prompt);
+      if (index === 0) assert.match(raw.message.content, /<hindsight_pages>/);
+      if (index === 2) assert.match(raw.message.content, /<hindsight_page_refresh>/);
+      const result = await gateHindsightResult(raw, { prompt }, ctx, version, {
+        getPoolService: () => ({ hasPool: () => false }),
+      });
+      assert.ok(result?.message?.content.includes(`memory for ${prompt}`));
+      assert.equal(result.message.display, true);
+      assert.doesNotMatch(result.message.content, /hindsight_pages|hindsight_page_refresh|FIRST STOP/);
+    }
+    assert.equal(a.queries.length, 3);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(a.h.warnings, []);
+    const diagnostics = fs.readFileSync(process.env.HINDSIGHT_DIAG_FILE, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(diagnostics.filter(row => row.event === 'gate').map(row => row.outcome),
+      ['injected', 'injected', 'injected']);
+  });
 
   for (const mode of ['pages', 'recall', 'reflect']) {
     await t.test(`${mode}: actual hook retrieves for two distinct prompts`, async (st) => {

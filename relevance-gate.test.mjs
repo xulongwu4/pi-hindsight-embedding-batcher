@@ -69,6 +69,17 @@ function fixture(probabilities = []) {
   return { ctx, calls, warnings };
 }
 
+for (const version of ['0.8.7', '0.8.8', '0.9.1']) {
+  test(`${version}: filters memory before delivery`, async () => {
+    const h = fixture([0.99, 0.01]);
+    const result = await gateHindsightResult(memory('The favorite color is blue.\n\nUnrelated fact.'), event, h.ctx, version);
+    assert.match(result?.message?.content ?? '', /The favorite color is blue\./);
+    assert.doesNotMatch(result.message.content, /Unrelated fact|roster/);
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.warnings, []);
+  });
+}
+
 test('irrelevant memory suppresses the entire message, including rosters', async () => {
   const h = fixture([0.01]);
   assert.equal(await gateHindsightResult(memory('The region is us-east-1.'), event, h.ctx), undefined);
